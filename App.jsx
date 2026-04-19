@@ -1,24 +1,23 @@
-import { useState, useRef, useCallback } from "react";
+import { useEffect, useRef, useState } from "react";
 
-// ── Background options ────────────────────────────────────────────────────────
 const BG_OPTIONS = [
   {
     id: "jp-classic",
-    label: "証明写真",
-    desc: "Blue-White Gradient",
+    label: "日式經典",
+    desc: "藍白漸層",
     render: (ctx, w, h) => {
-      const grad = ctx.createLinearGradient(0, 0, 0, h);
-      grad.addColorStop(0,   "#aecde0");
-      grad.addColorStop(0.5, "#d6eaf5");
-      grad.addColorStop(1,   "#f0f8ff");
-      ctx.fillStyle = grad;
+      const gradient = ctx.createLinearGradient(0, 0, 0, h);
+      gradient.addColorStop(0, "#aecde0");
+      gradient.addColorStop(0.5, "#d6eaf5");
+      gradient.addColorStop(1, "#f0f8ff");
+      ctx.fillStyle = gradient;
       ctx.fillRect(0, 0, w, h);
     },
   },
   {
     id: "jp-blue",
-    label: "青色",
-    desc: "Solid Blue",
+    label: "證件藍底",
+    desc: "純藍底色",
     render: (ctx, w, h) => {
       ctx.fillStyle = "#7db9d4";
       ctx.fillRect(0, 0, w, h);
@@ -26,8 +25,8 @@ const BG_OPTIONS = [
   },
   {
     id: "jp-white",
-    label: "白色",
-    desc: "Pure White",
+    label: "簡潔白底",
+    desc: "純白背景",
     render: (ctx, w, h) => {
       ctx.fillStyle = "#f8f9fb";
       ctx.fillRect(0, 0, w, h);
@@ -35,639 +34,1101 @@ const BG_OPTIONS = [
   },
   {
     id: "jp-meme",
-    label: "カオス",
-    desc: "Meme Blue 💥",
+    label: "炫彩藍底",
+    desc: "放射漸層",
     render: (ctx, w, h) => {
-      const grad = ctx.createRadialGradient(w/2, h/2, 0, w/2, h/2, w);
-      grad.addColorStop(0,   "#00c6ff");
-      grad.addColorStop(0.5, "#1e90ff");
-      grad.addColorStop(1,   "#0038b8");
-      ctx.fillStyle = grad;
+      const gradient = ctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w);
+      gradient.addColorStop(0, "#00c6ff");
+      gradient.addColorStop(0.5, "#1e90ff");
+      gradient.addColorStop(1, "#0038b8");
+      ctx.fillStyle = gradient;
       ctx.fillRect(0, 0, w, h);
     },
   },
 ];
 
-// ── Shared font face ──────────────────────────────────────────────────────────
+const OUTPUT_SIZE = 600;
+const PROCESS_MAX_SIZE = 960;
+
 const fontStyle = `
-  @import url('https://fonts.googleapis.com/css2?family=Zen+Antique+Soft&family=M+PLUS+Rounded+1c:wght@400;700;900&display=swap');
+  @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;700;900&family=Noto+Serif+TC:wght@600;700&display=swap');
 `;
 
-// ── Main App ──────────────────────────────────────────────────────────────────
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function nextFrame() {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+function loadImageFromUrl(url) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("圖片載入失敗，請重新選擇檔案。"));
+    image.src = url;
+  });
+}
+
+function canvasToBlob(canvas, type, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) {
+          reject(new Error("圖片輸出失敗，請再試一次。"));
+          return;
+        }
+        resolve(blob);
+      },
+      type,
+      quality,
+    );
+  });
+}
+
+function colorDistance(data, offset, background) {
+  const dr = data[offset] - background.r;
+  const dg = data[offset + 1] - background.g;
+  const db = data[offset + 2] - background.b;
+  return Math.sqrt(dr * dr + dg * dg + db * db);
+}
+
+function estimateBackgroundProfile(data, width, height) {
+  const patch = clamp(Math.round(Math.min(width, height) * 0.08), 8, 36);
+  const step = clamp(Math.round(patch / 4), 1, 6);
+  const samples = [];
+
+  function addRegion(startX, startY, endX, endY) {
+    for (let y = startY; y < endY; y += step) {
+      for (let x = startX; x < endX; x += step) {
+        const offset = (y * width + x) * 4;
+        samples.push([data[offset], data[offset + 1], data[offset + 2]]);
+      }
+    }
+  }
+
+  addRegion(0, 0, patch, patch);
+  addRegion(width - patch, 0, width, patch);
+  addRegion(0, height - patch, patch, height);
+  addRegion(width - patch, height - patch, width, height);
+
+  const edgeStep = clamp(Math.round(Math.min(width, height) * 0.04), 8, 24);
+  for (let x = 0; x < width; x += edgeStep) {
+    const top = x * 4;
+    const bottom = ((height - 1) * width + x) * 4;
+    samples.push([data[top], data[top + 1], data[top + 2]]);
+    samples.push([data[bottom], data[bottom + 1], data[bottom + 2]]);
+  }
+  for (let y = 0; y < height; y += edgeStep) {
+    const left = (y * width) * 4;
+    const right = (y * width + (width - 1)) * 4;
+    samples.push([data[left], data[left + 1], data[left + 2]]);
+    samples.push([data[right], data[right + 1], data[right + 2]]);
+  }
+
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  for (const [r, g, b] of samples) {
+    sumR += r;
+    sumG += g;
+    sumB += b;
+  }
+
+  const count = samples.length || 1;
+  const avgR = sumR / count;
+  const avgG = sumG / count;
+  const avgB = sumB / count;
+
+  let variance = 0;
+  for (const [r, g, b] of samples) {
+    const dr = r - avgR;
+    const dg = g - avgG;
+    const db = b - avgB;
+    variance += dr * dr + dg * dg + db * db;
+  }
+
+  const stdDev = Math.sqrt(variance / count);
+
+  return {
+    r: avgR,
+    g: avgG,
+    b: avgB,
+    hardThreshold: clamp(stdDev * 1.5 + 18, 18, 42),
+    softThreshold: clamp(stdDev * 2.4 + 30, 28, 68),
+  };
+}
+
+function blurAlphaMask(source, width, height, passes = 2) {
+  let current = source;
+
+  for (let pass = 0; pass < passes; pass += 1) {
+    const horizontal = new Uint8ClampedArray(source.length);
+    const vertical = new Uint8ClampedArray(source.length);
+
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        let sum = 0;
+        let samples = 0;
+        for (let offset = -1; offset <= 1; offset += 1) {
+          const sampleX = x + offset;
+          if (sampleX < 0 || sampleX >= width) {
+            continue;
+          }
+          sum += current[y * width + sampleX];
+          samples += 1;
+        }
+        horizontal[y * width + x] = Math.round(sum / samples);
+      }
+    }
+
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        let sum = 0;
+        let samples = 0;
+        for (let offset = -1; offset <= 1; offset += 1) {
+          const sampleY = y + offset;
+          if (sampleY < 0 || sampleY >= height) {
+            continue;
+          }
+          sum += horizontal[sampleY * width + x];
+          samples += 1;
+        }
+        vertical[y * width + x] = Math.round(sum / samples);
+      }
+    }
+
+    current = vertical;
+  }
+
+  return current;
+}
+
+async function removeBackgroundWithAlgorithm(file, onProgress) {
+  onProgress(8, "正在載入圖片...");
+
+  const objectUrl = URL.createObjectURL(file);
+
+  try {
+    const image = await loadImageFromUrl(objectUrl);
+    const scale = Math.min(1, PROCESS_MAX_SIZE / Math.max(image.naturalWidth, image.naturalHeight));
+    const width = Math.max(1, Math.round(image.naturalWidth * scale));
+    const height = Math.max(1, Math.round(image.naturalHeight * scale));
+
+    await nextFrame();
+    onProgress(20, "正在分析背景顏色...");
+
+    const sourceCanvas = document.createElement("canvas");
+    sourceCanvas.width = width;
+    sourceCanvas.height = height;
+
+    const sourceCtx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+    sourceCtx.drawImage(image, 0, 0, width, height);
+
+    const sourceImage = sourceCtx.getImageData(0, 0, width, height);
+    const profile = estimateBackgroundProfile(sourceImage.data, width, height);
+
+    await nextFrame();
+    onProgress(42, "正在分離主體與背景...");
+
+    const total = width * height;
+    const visited = new Uint8Array(total);
+    const queue = new Uint32Array(total);
+    let head = 0;
+    let tail = 0;
+
+    const pushPixel = (index) => {
+      if (visited[index]) {
+        return;
+      }
+      visited[index] = 1;
+      queue[tail] = index;
+      tail += 1;
+    };
+
+    const isBackgroundPixel = (index, threshold) => {
+      const offset = index * 4;
+      return colorDistance(sourceImage.data, offset, profile) <= threshold;
+    };
+
+    for (let x = 0; x < width; x += 1) {
+      const topIndex = x;
+      const bottomIndex = (height - 1) * width + x;
+      if (isBackgroundPixel(topIndex, profile.hardThreshold)) {
+        pushPixel(topIndex);
+      }
+      if (isBackgroundPixel(bottomIndex, profile.hardThreshold)) {
+        pushPixel(bottomIndex);
+      }
+    }
+
+    for (let y = 0; y < height; y += 1) {
+      const leftIndex = y * width;
+      const rightIndex = y * width + (width - 1);
+      if (isBackgroundPixel(leftIndex, profile.hardThreshold)) {
+        pushPixel(leftIndex);
+      }
+      if (isBackgroundPixel(rightIndex, profile.hardThreshold)) {
+        pushPixel(rightIndex);
+      }
+    }
+
+    while (head < tail) {
+      const index = queue[head];
+      head += 1;
+
+      const x = index % width;
+      const y = (index - x) / width;
+
+      if (x > 0) {
+        const next = index - 1;
+        if (!visited[next] && isBackgroundPixel(next, profile.softThreshold)) {
+          pushPixel(next);
+        }
+      }
+      if (x < width - 1) {
+        const next = index + 1;
+        if (!visited[next] && isBackgroundPixel(next, profile.softThreshold)) {
+          pushPixel(next);
+        }
+      }
+      if (y > 0) {
+        const next = index - width;
+        if (!visited[next] && isBackgroundPixel(next, profile.softThreshold)) {
+          pushPixel(next);
+        }
+      }
+      if (y < height - 1) {
+        const next = index + width;
+        if (!visited[next] && isBackgroundPixel(next, profile.softThreshold)) {
+          pushPixel(next);
+        }
+      }
+    }
+
+    await nextFrame();
+    onProgress(66, "正在柔化邊緣...");
+
+    const alphaMask = new Uint8ClampedArray(total);
+    for (let index = 0; index < total; index += 1) {
+      alphaMask[index] = visited[index] ? 0 : 255;
+    }
+
+    const softenedAlpha = blurAlphaMask(alphaMask, width, height, 2);
+
+    const outputCanvas = document.createElement("canvas");
+    outputCanvas.width = width;
+    outputCanvas.height = height;
+
+    const outputCtx = outputCanvas.getContext("2d");
+    const outputImage = outputCtx.createImageData(width, height);
+
+    let minX = width;
+    let minY = height;
+    let maxX = -1;
+    let maxY = -1;
+
+    for (let index = 0; index < total; index += 1) {
+      const offset = index * 4;
+      const alpha = softenedAlpha[index] < 12 ? 0 : softenedAlpha[index];
+
+      outputImage.data[offset] = sourceImage.data[offset];
+      outputImage.data[offset + 1] = sourceImage.data[offset + 1];
+      outputImage.data[offset + 2] = sourceImage.data[offset + 2];
+      outputImage.data[offset + 3] = alpha;
+
+      if (alpha > 20) {
+        const x = index % width;
+        const y = (index - x) / width;
+        minX = Math.min(minX, x);
+        minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x);
+        maxY = Math.max(maxY, y);
+      }
+    }
+
+    if (maxX < 0 || maxY < 0) {
+      throw new Error("目前無法從這張圖片辨識出主體，建議換一張主體更明確的照片。");
+    }
+
+    outputCtx.putImageData(outputImage, 0, 0);
+
+    await nextFrame();
+    onProgress(82, "正在產生透明主體...");
+
+    const blob = await canvasToBlob(outputCanvas, "image/png");
+
+    return {
+      blob,
+      bounds: {
+        x: minX,
+        y: minY,
+        width: maxX - minX + 1,
+        height: maxY - minY + 1,
+      },
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function composePortrait(transparentBlob, bgId, format, bounds) {
+  const selectedBackground = BG_OPTIONS.find((item) => item.id === bgId) ?? BG_OPTIONS[0];
+  const objectUrl = URL.createObjectURL(transparentBlob);
+
+  try {
+    const image = await loadImageFromUrl(objectUrl);
+    const canvas = document.createElement("canvas");
+    canvas.width = OUTPUT_SIZE;
+    canvas.height = OUTPUT_SIZE;
+
+    const ctx = canvas.getContext("2d");
+    selectedBackground.render(ctx, OUTPUT_SIZE, OUTPUT_SIZE);
+
+    const crop = bounds?.width && bounds?.height
+      ? bounds
+      : { x: 0, y: 0, width: image.naturalWidth, height: image.naturalHeight };
+
+    const targetHeight = OUTPUT_SIZE * 0.84;
+    const scale = targetHeight / crop.height;
+    const drawWidth = crop.width * scale;
+    const drawHeight = crop.height * scale;
+    const drawX = (OUTPUT_SIZE - drawWidth) / 2;
+    const drawY = (OUTPUT_SIZE - drawHeight) / 2 + OUTPUT_SIZE * 0.035;
+
+    ctx.drawImage(
+      image,
+      crop.x,
+      crop.y,
+      crop.width,
+      crop.height,
+      drawX,
+      drawY,
+      drawWidth,
+      drawHeight,
+    );
+
+    return canvas.toDataURL(format === "png" ? "image/png" : "image/jpeg", 0.95);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 export default function App() {
-  const [phase, setPhase]           = useState("upload");   // upload | processing | result
+  const [phase, setPhase] = useState("upload");
   const [originalSrc, setOriginalSrc] = useState(null);
-  const [resultSrc, setResultSrc]   = useState(null);
+  const [resultSrc, setResultSrc] = useState(null);
   const [selectedBg, setSelectedBg] = useState("jp-classic");
-  const [format, setFormat]         = useState("jpg");
-  const [progress, setProgress]     = useState(0);
-  const [progressMsg, setProgressMsg] = useState("起動中...");
-  const [dragOver, setDragOver]     = useState(false);
-  const [error, setError]           = useState(null);
+  const [format, setFormat] = useState("jpg");
+  const [progress, setProgress] = useState(0);
+  const [progressMsg, setProgressMsg] = useState("等待上傳圖片");
+  const [dragOver, setDragOver] = useState(false);
+  const [error, setError] = useState(null);
 
   const fileInputRef = useRef(null);
-  const canvasRef    = useRef(null);
   const originalBlobRef = useRef(null);
+  const originalUrlRef = useRef(null);
+  const cutoutBlobRef = useRef(null);
+  const cutoutBoundsRef = useRef(null);
 
-  // ── Load image file ─────────────────────────────────────────────────────────
-  const loadFile = useCallback((file) => {
-    if (!file || !file.type.startsWith("image/")) {
-      setError("画像ファイルを選択してください！");
-      return;
-    }
-    setError(null);
-    const url = URL.createObjectURL(file);
-    setOriginalSrc(url);
-    originalBlobRef.current = file;
-    setPhase("ready");
+  useEffect(() => {
+    return () => {
+      if (originalUrlRef.current) {
+        URL.revokeObjectURL(originalUrlRef.current);
+      }
+    };
   }, []);
 
-  const onFileChange = (e) => loadFile(e.target.files[0]);
-  const onDrop = (e) => {
-    e.preventDefault();
-    setDragOver(false);
-    loadFile(e.dataTransfer.files[0]);
-  };
+  useEffect(() => {
+    if (phase !== "result" || !cutoutBlobRef.current) {
+      return undefined;
+    }
 
-  // ── Composite: transparent PNG + background ─────────────────────────────────
-  const composite = useCallback(async (transparentBlob, bgId) => {
-    const bg = BG_OPTIONS.find(b => b.id === bgId);
-    const img = new Image();
-    const url = URL.createObjectURL(transparentBlob);
-    await new Promise((res, rej) => {
-      img.onload = res;
-      img.onerror = rej;
-      img.src = url;
-    });
+    let cancelled = false;
 
-    const SIZE = 600;
-    const canvas = canvasRef.current;
-    canvas.width  = SIZE;
-    canvas.height = SIZE;
-    const ctx = canvas.getContext("2d");
-
-    // Draw background
-    bg.render(ctx, SIZE, SIZE);
-
-    // Draw subject centered, scaled to fill ~80% height
-    const scale = (SIZE * 0.85) / img.height;
-    const dw = img.width  * scale;
-    const dh = img.height * scale;
-    const dx = (SIZE - dw) / 2;
-    const dy = (SIZE - dh) / 2 + SIZE * 0.03;
-    ctx.drawImage(img, dx, dy, dw, dh);
-
-    URL.revokeObjectURL(url);
-    return canvas.toDataURL(format === "jpg" ? "image/jpeg" : "image/png", 0.95);
-  }, [format]);
-
-  // ── Main processing pipeline ────────────────────────────────────────────────
-  const processImage = useCallback(async () => {
-    if (!originalBlobRef.current) return;
-    setPhase("processing");
-    setProgress(0);
-    setProgressMsg("ライブラリを読み込み中…");
-    setError(null);
-
-    try {
-      // Dynamic import of background removal lib
-      const { removeBackground } = await import(
-        "https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.4.5/+esm"
+    (async () => {
+      const nextResult = await composePortrait(
+        cutoutBlobRef.current,
+        selectedBg,
+        format,
+        cutoutBoundsRef.current,
       );
 
-      setProgressMsg("AIが背景を解析中…");
-      setProgress(10);
+      if (!cancelled) {
+        setResultSrc(nextResult);
+      }
+    })();
 
-      const transparentBlob = await removeBackground(originalBlobRef.current, {
-        publicPath: "https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.4.5/dist/browser/",
-        progress: (key, cur, total) => {
-          if (total > 0) {
-            const pct = Math.round((cur / total) * 80) + 10;
-            setProgress(Math.min(pct, 90));
-            if (key.includes("fetch")) setProgressMsg("モデルをダウンロード中…");
-            else if (key.includes("run"))  setProgressMsg("背景を削除中…");
-          }
-        },
-      });
+    return () => {
+      cancelled = true;
+    };
+  }, [phase, selectedBg, format]);
 
-      setProgressMsg("背景を合成中…");
-      setProgress(95);
+  function updateProgress(nextProgress, message) {
+    setProgress(nextProgress);
+    setProgressMsg(message);
+  }
 
-      const dataUrl = await composite(transparentBlob, selectedBg);
-      setResultSrc(dataUrl);
-      setProgress(100);
-      setProgressMsg("完成！");
+  function clearProcessedState() {
+    cutoutBlobRef.current = null;
+    cutoutBoundsRef.current = null;
+    setResultSrc(null);
+  }
+
+  function loadFile(file) {
+    if (!file || !file.type.startsWith("image/")) {
+      setError("請選擇圖片檔案。");
+      return;
+    }
+
+    if (originalUrlRef.current) {
+      URL.revokeObjectURL(originalUrlRef.current);
+    }
+
+    const objectUrl = URL.createObjectURL(file);
+    originalUrlRef.current = objectUrl;
+    originalBlobRef.current = file;
+
+    clearProcessedState();
+    setOriginalSrc(objectUrl);
+    setError(null);
+    setProgress(0);
+    setProgressMsg("圖片已載入，可以開始自動去背。");
+    setPhase("ready");
+  }
+
+  async function processImage() {
+    if (!originalBlobRef.current) {
+      return;
+    }
+
+    setError(null);
+    setPhase("processing");
+    updateProgress(4, "準備開始處理...");
+
+    try {
+      await nextFrame();
+
+      const { blob, bounds } = await removeBackgroundWithAlgorithm(
+        originalBlobRef.current,
+        updateProgress,
+      );
+
+      cutoutBlobRef.current = blob;
+      cutoutBoundsRef.current = bounds;
+
+      updateProgress(92, "正在套用背景...");
+      await nextFrame();
+
+      const composedResult = await composePortrait(blob, selectedBg, format, bounds);
+
+      setResultSrc(composedResult);
+      updateProgress(100, "輸出完成");
       setPhase("result");
-    } catch (err) {
-      console.error(err);
-      setError(`エラーが発生しました: ${err.message}`);
+    } catch (processingError) {
+      console.error(processingError);
+      setError(`處理失敗：${processingError.message}`);
       setPhase("ready");
     }
-  }, [selectedBg, composite]);
+  }
 
-  // ── Re-apply background without re-running AI ───────────────────────────────
-  // (stored transparent blob not kept in this demo; just re-process)
-  // ── Download ────────────────────────────────────────────────────────────────
-  const download = () => {
-    const a = document.createElement("a");
-    a.href = resultSrc;
-    a.download = `証明写真_${Date.now()}.${format}`;
-    a.click();
-  };
+  function download() {
+    if (!resultSrc) {
+      return;
+    }
 
-  const reset = () => {
-    setPhase("upload");
-    setOriginalSrc(null);
-    setResultSrc(null);
+    const link = document.createElement("a");
+    link.href = resultSrc;
+    link.download = `日式證件照_${Date.now()}.${format}`;
+    link.click();
+  }
+
+  function reset() {
+    if (originalUrlRef.current) {
+      URL.revokeObjectURL(originalUrlRef.current);
+      originalUrlRef.current = null;
+    }
+
     originalBlobRef.current = null;
-    setProgress(0);
-    setError(null);
-    if (fileInputRef.current) fileInputRef.current.value = "";
-  };
+    clearProcessedState();
 
-  // ── Render ───────────────────────────────────────────────────────────────────
+    setOriginalSrc(null);
+    setError(null);
+    setProgress(0);
+    setProgressMsg("等待上傳圖片");
+    setPhase("upload");
+
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  }
+
+  const steps = [
+    { id: "upload", number: 1, label: "放入照片", phases: ["upload", "ready"] },
+    { id: "remove", number: 2, label: "自動去背", phases: ["processing"] },
+    { id: "export", number: 3, label: "輸出成品", phases: ["result"] },
+  ];
+
   return (
     <>
       <style>{fontStyle}</style>
       <style>{`
         *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-        body { background: #0a1628; }
+        body {
+          background: radial-gradient(circle at top, #12315c 0%, #0a1628 45%, #071120 100%);
+        }
+
+        button, input {
+          font: inherit;
+        }
 
         .root {
           min-height: 100vh;
-          background: #0a1628;
-          font-family: 'M PLUS Rounded 1c', sans-serif;
-          color: #e8f0fe;
+          padding: 24px 16px 48px;
           display: flex;
           flex-direction: column;
           align-items: center;
-          padding: 24px 16px 48px;
+          color: #e8f0fe;
+          font-family: 'Noto Sans TC', sans-serif;
         }
 
-        /* ── Header ── */
         .header {
           text-align: center;
-          margin-bottom: 32px;
+          margin-bottom: 28px;
         }
+
         .header-badge {
           display: inline-block;
+          margin-bottom: 12px;
+          padding: 6px 14px;
+          border-radius: 999px;
           background: linear-gradient(135deg, #e53935, #c62828);
           color: #fff;
           font-size: 11px;
           font-weight: 900;
-          letter-spacing: 3px;
-          padding: 4px 14px;
-          border-radius: 2px;
-          margin-bottom: 10px;
+          letter-spacing: 2px;
         }
+
         .header h1 {
-          font-family: 'Zen Antique Soft', serif;
-          font-size: clamp(26px, 5vw, 48px);
-          font-weight: 400;
-          line-height: 1.1;
+          font-family: 'Noto Serif TC', serif;
+          font-size: clamp(28px, 5vw, 48px);
+          line-height: 1.15;
           color: #fff;
         }
+
         .header h1 span {
           color: #64b5f6;
         }
+
         .header p {
-          margin-top: 8px;
-          font-size: 13px;
-          color: #90a4d0;
+          margin-top: 10px;
+          color: #9cb5dc;
+          font-size: 14px;
         }
 
-        /* ── Card ── */
         .card {
           width: 100%;
-          max-width: 680px;
-          background: #0f2040;
-          border: 1px solid #1e3a60;
-          border-radius: 16px;
+          max-width: 760px;
+          background: rgba(12, 28, 52, 0.88);
+          border: 1px solid #1f3d67;
+          border-radius: 18px;
           padding: 28px;
-          margin-bottom: 20px;
+          box-shadow: 0 24px 80px rgba(0, 0, 0, 0.28);
+          backdrop-filter: blur(8px);
         }
 
-        /* ── Drop zone ── */
+        .steps {
+          display: flex;
+          flex-wrap: wrap;
+          justify-content: center;
+          gap: 10px;
+          margin-bottom: 26px;
+        }
+
+        .step-wrap {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+        }
+
+        .step {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          color: #48688f;
+          font-size: 13px;
+          font-weight: 700;
+        }
+
+        .step.active {
+          color: #64b5f6;
+        }
+
+        .step.done {
+          color: #69c779;
+        }
+
+        .step-num {
+          width: 24px;
+          height: 24px;
+          border: 2px solid currentColor;
+          border-radius: 999px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 11px;
+        }
+
+        .step-sep {
+          color: #355377;
+          font-size: 11px;
+        }
+
         .dropzone {
-          border: 2px dashed #2a4d7a;
-          border-radius: 12px;
+          border: 2px dashed #2d537f;
+          border-radius: 14px;
           padding: 48px 24px;
           text-align: center;
           cursor: pointer;
-          transition: all .2s;
-          background: #071120;
+          background: rgba(5, 15, 28, 0.65);
+          transition: border-color 0.2s ease, transform 0.2s ease, background 0.2s ease;
         }
-        .dropzone:hover, .dropzone.over {
+
+        .dropzone:hover,
+        .dropzone.over {
           border-color: #64b5f6;
-          background: #0d1e35;
+          background: rgba(13, 30, 53, 0.92);
+          transform: translateY(-2px);
         }
+
         .dropzone-icon {
-          font-size: 48px;
+          font-size: 52px;
           margin-bottom: 12px;
         }
+
         .dropzone h2 {
-          font-size: 18px;
-          font-weight: 700;
+          color: #d8e7ff;
+          font-size: 20px;
           margin-bottom: 6px;
-          color: #cce0ff;
         }
+
         .dropzone p {
-          font-size: 13px;
-          color: #5a7aa8;
+          color: #89a5cd;
+          font-size: 14px;
         }
+
         .dropzone-btn {
           display: inline-block;
-          margin-top: 16px;
-          padding: 10px 24px;
-          background: linear-gradient(135deg, #1565c0, #0d47a1);
-          color: #fff;
-          border-radius: 8px;
-          font-weight: 700;
-          font-size: 14px;
+          margin-top: 18px;
+          padding: 11px 22px;
           border: none;
+          border-radius: 10px;
+          background: linear-gradient(135deg, #1976d2, #0d47a1);
+          color: #fff;
+          font-weight: 800;
           cursor: pointer;
-          transition: opacity .15s;
         }
-        .dropzone-btn:hover { opacity: .85; }
 
-        /* ── Preview row ── */
         .preview-row {
           display: flex;
-          gap: 16px;
-          align-items: flex-start;
           flex-wrap: wrap;
+          gap: 16px;
+          margin-bottom: 24px;
         }
+
         .preview-box {
-          flex: 1 1 240px;
+          flex: 1 1 260px;
         }
+
         .preview-label {
-          font-size: 11px;
-          font-weight: 700;
-          letter-spacing: 2px;
-          color: #5a7aa8;
           margin-bottom: 8px;
+          color: #7d9bc4;
+          font-size: 12px;
+          font-weight: 700;
+          letter-spacing: 1.5px;
           text-transform: uppercase;
         }
+
         .preview-img {
           width: 100%;
           aspect-ratio: 1;
           object-fit: cover;
-          border-radius: 10px;
-          border: 1px solid #1e3a60;
+          border-radius: 12px;
+          border: 1px solid #23466f;
           background: repeating-conic-gradient(#1a2a45 0% 25%, #0f1e35 0% 50%) 0 0 / 20px 20px;
         }
 
-        /* ── Options ── */
         .section-title {
-          font-size: 13px;
-          font-weight: 700;
-          letter-spacing: 2px;
-          color: #5a7aa8;
           margin-bottom: 10px;
+          color: #7d9bc4;
+          font-size: 12px;
+          font-weight: 700;
+          letter-spacing: 1.5px;
           text-transform: uppercase;
         }
+
         .bg-grid {
           display: grid;
-          grid-template-columns: repeat(4, 1fr);
+          grid-template-columns: repeat(4, minmax(0, 1fr));
           gap: 10px;
-          margin-bottom: 20px;
+          margin-bottom: 22px;
         }
+
         .bg-option {
           border: 2px solid transparent;
-          border-radius: 10px;
+          border-radius: 12px;
           overflow: hidden;
+          background: transparent;
           cursor: pointer;
-          transition: all .15s;
-          background: none;
+          transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
           padding: 0;
         }
+
+        .bg-option:hover {
+          transform: translateY(-1px);
+        }
+
         .bg-option.active {
           border-color: #64b5f6;
-          box-shadow: 0 0 0 3px rgba(100,181,246,.25);
+          box-shadow: 0 0 0 3px rgba(100, 181, 246, 0.25);
         }
+
         .bg-swatch {
           width: 100%;
           aspect-ratio: 1;
-          border-radius: 8px;
         }
+
         .bg-swatch.jp-classic {
-          background: linear-gradient(180deg, #aecde0 0%, #d6eaf5 50%, #f0f8ff 100%);
+          background: linear-gradient(180deg, #aecde0 0%, #d6eaf5 55%, #f0f8ff 100%);
         }
+
         .bg-swatch.jp-blue {
           background: #7db9d4;
         }
+
         .bg-swatch.jp-white {
           background: #f8f9fb;
-          border: 1px solid #2a4d7a;
+          border-bottom: 1px solid #24466b;
         }
+
         .bg-swatch.jp-meme {
           background: radial-gradient(circle, #00c6ff, #0038b8);
         }
+
         .bg-name {
-          font-size: 11px;
-          color: #90a4d0;
+          padding: 8px 4px;
           text-align: center;
-          padding: 4px 2px;
+          color: #d3e4ff;
+          font-size: 11px;
+          line-height: 1.4;
+        }
+
+        .bg-desc {
+          color: #6f8fb7;
+          font-size: 10px;
         }
 
         .format-row {
           display: flex;
           gap: 10px;
-          margin-bottom: 20px;
+          margin-bottom: 22px;
         }
+
         .fmt-btn {
           flex: 1;
-          padding: 10px;
-          border-radius: 8px;
-          border: 2px solid #1e3a60;
+          padding: 12px;
+          border: 2px solid #23466f;
+          border-radius: 10px;
           background: transparent;
-          color: #90a4d0;
-          font-weight: 700;
-          font-size: 14px;
+          color: #9bb7dd;
+          font-weight: 800;
           cursor: pointer;
-          font-family: 'M PLUS Rounded 1c', sans-serif;
-          transition: all .15s;
+          transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
         }
+
         .fmt-btn.active {
           border-color: #64b5f6;
+          background: rgba(100, 181, 246, 0.12);
           color: #64b5f6;
-          background: rgba(100,181,246,.08);
         }
 
-        /* ── Buttons ── */
-        .btn-primary {
-          width: 100%;
-          padding: 14px;
-          background: linear-gradient(135deg, #e53935, #c62828);
-          color: #fff;
-          font-weight: 900;
-          font-size: 16px;
-          border: none;
-          border-radius: 10px;
-          cursor: pointer;
-          font-family: 'M PLUS Rounded 1c', sans-serif;
-          letter-spacing: 1px;
-          transition: opacity .15s, transform .1s;
-        }
-        .btn-primary:hover { opacity: .9; transform: translateY(-1px); }
-        .btn-primary:active { transform: translateY(0); }
-        .btn-primary:disabled { opacity: .4; cursor: not-allowed; transform: none; }
-
-        .btn-secondary {
-          width: 100%;
-          padding: 12px;
-          background: transparent;
-          color: #64b5f6;
-          font-weight: 700;
-          font-size: 14px;
-          border: 2px solid #1e3a60;
-          border-radius: 10px;
-          cursor: pointer;
-          font-family: 'M PLUS Rounded 1c', sans-serif;
-          margin-top: 10px;
-          transition: border-color .15s;
-        }
-        .btn-secondary:hover { border-color: #64b5f6; }
-
+        .btn-primary,
+        .btn-secondary,
         .btn-download {
           width: 100%;
-          padding: 14px;
-          background: linear-gradient(135deg, #1565c0, #0d47a1);
-          color: #fff;
-          font-weight: 900;
-          font-size: 16px;
           border: none;
-          border-radius: 10px;
+          border-radius: 12px;
           cursor: pointer;
-          font-family: 'M PLUS Rounded 1c', sans-serif;
-          letter-spacing: 1px;
-          transition: opacity .15s, transform .1s;
-          margin-bottom: 10px;
+          transition: opacity 0.15s ease, transform 0.15s ease, border-color 0.15s ease;
         }
-        .btn-download:hover { opacity: .9; transform: translateY(-1px); }
 
-        /* ── Progress ── */
-        .progress-wrap {
-          margin-bottom: 20px;
+        .btn-primary,
+        .btn-download {
+          padding: 14px;
+          color: #fff;
+          font-size: 16px;
+          font-weight: 900;
         }
+
+        .btn-primary {
+          background: linear-gradient(135deg, #e53935, #c62828);
+        }
+
+        .btn-download {
+          margin-bottom: 10px;
+          background: linear-gradient(135deg, #1976d2, #0d47a1);
+        }
+
+        .btn-secondary {
+          padding: 12px;
+          background: transparent;
+          border: 2px solid #23466f;
+          color: #64b5f6;
+          font-weight: 800;
+          margin-top: 10px;
+        }
+
+        .btn-primary:hover,
+        .btn-secondary:hover,
+        .btn-download:hover {
+          opacity: 0.92;
+          transform: translateY(-1px);
+        }
+
+        .progress-wrap {
+          margin-top: 14px;
+        }
+
         .progress-bar-bg {
           width: 100%;
-          height: 8px;
+          height: 9px;
           background: #0d1e35;
-          border-radius: 4px;
+          border-radius: 999px;
           overflow: hidden;
           margin-bottom: 8px;
         }
+
         .progress-bar-fill {
           height: 100%;
-          background: linear-gradient(90deg, #1565c0, #64b5f6);
-          border-radius: 4px;
-          transition: width .3s ease;
+          border-radius: 999px;
+          background: linear-gradient(90deg, #1976d2, #64b5f6);
+          transition: width 0.3s ease;
         }
+
         .progress-text {
-          font-size: 12px;
-          color: #5a7aa8;
           display: flex;
           justify-content: space-between;
+          color: #7f9bc3;
+          font-size: 12px;
         }
 
-        /* ── Processing animation ── */
         .processing-center {
           text-align: center;
-          padding: 32px 0;
+          padding: 28px 0 12px;
         }
+
         .spinner {
-          width: 56px;
-          height: 56px;
-          border: 4px solid #1e3a60;
+          width: 58px;
+          height: 58px;
+          margin: 0 auto 16px;
+          border: 4px solid #214165;
           border-top-color: #64b5f6;
           border-radius: 50%;
-          animation: spin .8s linear infinite;
-          margin: 0 auto 16px;
+          animation: spin 0.85s linear infinite;
         }
-        @keyframes spin { to { transform: rotate(360deg); } }
+
+        @keyframes spin {
+          to { transform: rotate(360deg); }
+        }
+
         .processing-center h3 {
-          font-size: 16px;
-          color: #cce0ff;
-          margin-bottom: 4px;
+          color: #d5e6ff;
+          font-size: 17px;
+          margin-bottom: 6px;
         }
+
         .processing-center p {
-          font-size: 12px;
-          color: #5a7aa8;
-        }
-
-        /* ── Steps indicator ── */
-        .steps {
-          display: flex;
-          justify-content: center;
-          gap: 8px;
-          margin-bottom: 28px;
-        }
-        .step {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          font-size: 12px;
-          color: #2a4d7a;
-          font-weight: 700;
-        }
-        .step.active { color: #64b5f6; }
-        .step.done   { color: #43a047; }
-        .step-num {
-          width: 22px;
-          height: 22px;
-          border-radius: 50%;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          font-size: 11px;
-          border: 2px solid currentColor;
-        }
-        .step-sep { color: #1e3a60; font-size: 10px; }
-
-        /* ── Error ── */
-        .error-box {
-          background: rgba(229,57,53,.1);
-          border: 1px solid rgba(229,57,53,.3);
-          border-radius: 8px;
-          padding: 10px 14px;
+          color: #7f9bc3;
           font-size: 13px;
-          color: #ef9a9a;
-          margin-top: 12px;
         }
 
-        /* ── Result badge ── */
+        .error-box {
+          margin-top: 14px;
+          padding: 12px 14px;
+          border-radius: 10px;
+          border: 1px solid rgba(229, 57, 53, 0.35);
+          background: rgba(229, 57, 53, 0.12);
+          color: #ffb5b3;
+          font-size: 13px;
+        }
+
+        .tip-box {
+          margin-top: 16px;
+          padding: 14px 16px;
+          border-radius: 12px;
+          background: rgba(16, 35, 63, 0.9);
+          border: 1px solid #23466f;
+          color: #9cb5dc;
+          font-size: 13px;
+          line-height: 1.7;
+        }
+
         .result-badge {
           text-align: center;
           margin-bottom: 20px;
         }
+
         .result-badge h2 {
-          font-family: 'Zen Antique Soft', serif;
-          font-size: 22px;
+          font-family: 'Noto Serif TC', serif;
+          font-size: 24px;
           color: #fff;
-          margin-bottom: 4px;
-        }
-        .result-badge p {
-          font-size: 13px;
-          color: #90a4d0;
+          margin-bottom: 6px;
         }
 
-        /* ── Footer ── */
+        .result-badge p {
+          color: #8ea9d2;
+          font-size: 14px;
+        }
+
         .footer {
-          text-align: center;
+          margin-top: 16px;
+          color: #4d6b92;
           font-size: 11px;
-          color: #2a4d7a;
-          margin-top: 12px;
+          text-align: center;
           letter-spacing: 1px;
+        }
+
+        @media (max-width: 700px) {
+          .card {
+            padding: 20px;
+          }
+
+          .bg-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+          }
         }
       `}</style>
 
-      <canvas ref={canvasRef} style={{ display: "none" }} />
-
       <div className="root">
-        {/* Header */}
         <div className="header">
-          <div className="header-badge">🇯🇵 CERTIFIED FAKE ID PHOTO GENERATOR</div>
-          <h1>証明写真<span>メーカー</span></h1>
-          <p>Upload anything · Remove background · Apply JP passport blue · Download</p>
+          <div className="header-badge">JAPAN STYLE PHOTO MAKER</div>
+          <h1>日式<span>證件照產生器</span></h1>
+          <p>放入照片、自動去背、套用背景、下載輸出，一次完成。</p>
         </div>
 
-        {/* Step indicator */}
         <div className="steps">
-          {[
-            { n: 1, label: "アップロード", phases: ["upload","ready"] },
-            { n: 2, label: "AI処理",       phases: ["processing"]     },
-            { n: 3, label: "完成",         phases: ["result"]         },
-          ].map((s, i) => {
-            const isDone   = (s.n === 1 && ["processing","result"].includes(phase))
-                           || (s.n === 2 && phase === "result");
-            const isActive = s.phases.includes(phase);
+          {steps.map((step, index) => {
+            const isDone =
+              (step.number === 1 && ["processing", "result"].includes(phase)) ||
+              (step.number === 2 && phase === "result");
+            const isActive = step.phases.includes(phase);
+
             return (
-              <>
-                {i > 0 && <span key={`sep${i}`} className="step-sep">▶</span>}
-                <span key={s.n} className={`step ${isDone ? "done" : isActive ? "active" : ""}`}>
-                  <span className="step-num">{isDone ? "✓" : s.n}</span>
-                  {s.label}
+              <div key={step.id} className="step-wrap">
+                {index > 0 && <span className="step-sep">▶</span>}
+                <span className={`step ${isDone ? "done" : isActive ? "active" : ""}`}>
+                  <span className="step-num">{isDone ? "✓" : step.number}</span>
+                  {step.label}
                 </span>
-              </>
+              </div>
             );
           })}
         </div>
 
-        {/* ── Phase: UPLOAD ── */}
         {(phase === "upload" || phase === "ready") && (
           <div className="card">
-            {/* Drop zone */}
             {phase === "upload" && (
-              <div
-                className={`dropzone ${dragOver ? "over" : ""}`}
-                onClick={() => fileInputRef.current.click()}
-                onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-                onDragLeave={() => setDragOver(false)}
-                onDrop={onDrop}
-              >
-                <div className="dropzone-icon">📸</div>
-                <h2>画像をドラッグ＆ドロップ</h2>
-                <p>人間でも、猫でも、ぬいぐるみでも全部OK</p>
-                <button className="dropzone-btn">ファイルを選択</button>
+              <>
+                <div
+                  className={`dropzone ${dragOver ? "over" : ""}`}
+                  onClick={() => fileInputRef.current?.click()}
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    setDragOver(true);
+                  }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    setDragOver(false);
+                    loadFile(event.dataTransfer.files[0]);
+                  }}
+                >
+                  <div className="dropzone-icon">📸</div>
+                  <h2>拖曳照片到這裡</h2>
+                  <p>支援人物照、寵物照、玩偶照，只要是圖片都可以。</p>
+                  <button type="button" className="dropzone-btn">
+                    選擇圖片
+                  </button>
+                </div>
+
                 <input
                   ref={fileInputRef}
                   type="file"
                   accept="image/*"
                   style={{ display: "none" }}
-                  onChange={onFileChange}
+                  onChange={(event) => loadFile(event.target.files[0])}
                 />
-              </div>
+
+                <div className="tip-box">
+                  建議使用主體清楚、背景較單純的照片，自動去背效果會更穩定。
+                </div>
+
+                {error && <div className="error-box">⚠️ {error}</div>}
+              </>
             )}
 
-            {/* Preview + options */}
             {phase === "ready" && (
               <>
-                <div className="preview-row" style={{ marginBottom: 24 }}>
+                <div className="preview-row">
                   <div className="preview-box">
-                    <div className="preview-label">元の画像</div>
-                    <img src={originalSrc} className="preview-img" alt="original" />
+                    <div className="preview-label">原始照片</div>
+                    <img src={originalSrc} className="preview-img" alt="原始照片" />
                   </div>
                 </div>
 
-                {/* Background selector */}
-                <div className="section-title">背景を選択</div>
+                <div className="section-title">選擇背景</div>
                 <div className="bg-grid">
-                  {BG_OPTIONS.map(bg => (
+                  {BG_OPTIONS.map((background) => (
                     <button
-                      key={bg.id}
-                      className={`bg-option ${selectedBg === bg.id ? "active" : ""}`}
-                      onClick={() => setSelectedBg(bg.id)}
+                      key={background.id}
+                      type="button"
+                      className={`bg-option ${selectedBg === background.id ? "active" : ""}`}
+                      onClick={() => setSelectedBg(background.id)}
                     >
-                      <div className={`bg-swatch ${bg.id}`} />
-                      <div className="bg-name">{bg.label}<br/><span style={{fontSize:10,color:"#3a5a80"}}>{bg.desc}</span></div>
+                      <div className={`bg-swatch ${background.id}`} />
+                      <div className="bg-name">
+                        {background.label}
+                        <div className="bg-desc">{background.desc}</div>
+                      </div>
                     </button>
                   ))}
                 </div>
 
-                {/* Format selector */}
-                <div className="section-title">出力形式</div>
+                <div className="section-title">輸出格式</div>
                 <div className="format-row">
-                  {["jpg", "png"].map(f => (
+                  {["jpg", "png"].map((item) => (
                     <button
-                      key={f}
-                      className={`fmt-btn ${format === f ? "active" : ""}`}
-                      onClick={() => setFormat(f)}
+                      key={item}
+                      type="button"
+                      className={`fmt-btn ${format === item ? "active" : ""}`}
+                      onClick={() => setFormat(item)}
                     >
-                      .{f.toUpperCase()}
-                      {f === "jpg" && <span style={{fontSize:10,fontWeight:400,marginLeft:4}}>小さい</span>}
-                      {f === "png" && <span style={{fontSize:10,fontWeight:400,marginLeft:4}}>透過あり</span>}
+                      .{item.toUpperCase()}
                     </button>
                   ))}
                 </div>
 
-                {/* Process button */}
-                <button className="btn-primary" onClick={processImage}>
-                  🪄 AIで背景を削除する
+                <button type="button" className="btn-primary" onClick={processImage}>
+                  開始自動去背並產生證件照
                 </button>
-                <button className="btn-secondary" onClick={reset}>
-                  やり直す
+                <button type="button" className="btn-secondary" onClick={reset}>
+                  重新選圖
                 </button>
+
+                <div className="tip-box">
+                  流程會依序執行：放圖 → 自動去背 → 套用背景 → 輸出圖片。
+                </div>
 
                 {error && <div className="error-box">⚠️ {error}</div>}
               </>
@@ -675,56 +1136,92 @@ export default function App() {
           </div>
         )}
 
-        {/* ── Phase: PROCESSING ── */}
         {phase === "processing" && (
           <div className="card">
             <div className="processing-center">
               <div className="spinner" />
               <h3>{progressMsg}</h3>
-              <p>初回はモデルのダウンロードで少し時間がかかります</p>
+              <p>系統會自動去除背景並輸出成日式證件照風格。</p>
             </div>
+
             <div className="progress-wrap">
               <div className="progress-bar-bg">
                 <div className="progress-bar-fill" style={{ width: `${progress}%` }} />
               </div>
               <div className="progress-text">
-                <span>処理中...</span>
+                <span>處理進度</span>
                 <span>{progress}%</span>
               </div>
             </div>
           </div>
         )}
 
-        {/* ── Phase: RESULT ── */}
         {phase === "result" && (
           <div className="card">
             <div className="result-badge">
-              <h2>✅ 証明写真が完成しました！</h2>
-              <p>ダウンロードして履歴書に貼ってください（自己責任で）</p>
+              <h2>證件照已完成</h2>
+              <p>你可以直接下載，也可以調整背景與輸出格式後再下載。</p>
             </div>
 
-            <div className="preview-row" style={{ marginBottom: 24 }}>
+            <div className="preview-row">
               <div className="preview-box">
-                <div className="preview-label">元の画像</div>
-                <img src={originalSrc} className="preview-img" alt="original" />
+                <div className="preview-label">原始照片</div>
+                <img src={originalSrc} className="preview-img" alt="原始照片" />
               </div>
               <div className="preview-box">
-                <div className="preview-label">✨ 完成</div>
-                <img src={resultSrc} className="preview-img" alt="result" style={{background:"none"}} />
+                <div className="preview-label">輸出結果</div>
+                <img
+                  src={resultSrc}
+                  className="preview-img"
+                  alt="輸出結果"
+                  style={{ background: "none" }}
+                />
               </div>
             </div>
 
-            <button className="btn-download" onClick={download}>
-              ⬇ .{format.toUpperCase()} でダウンロード
+            <div className="section-title">調整背景</div>
+            <div className="bg-grid">
+              {BG_OPTIONS.map((background) => (
+                <button
+                  key={background.id}
+                  type="button"
+                  className={`bg-option ${selectedBg === background.id ? "active" : ""}`}
+                  onClick={() => setSelectedBg(background.id)}
+                >
+                  <div className={`bg-swatch ${background.id}`} />
+                  <div className="bg-name">
+                    {background.label}
+                    <div className="bg-desc">{background.desc}</div>
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            <div className="section-title">輸出格式</div>
+            <div className="format-row">
+              {["jpg", "png"].map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  className={`fmt-btn ${format === item ? "active" : ""}`}
+                  onClick={() => setFormat(item)}
+                >
+                  .{item.toUpperCase()}
+                </button>
+              ))}
+            </div>
+
+            <button type="button" className="btn-download" onClick={download}>
+              下載目前圖片
             </button>
-            <button className="btn-secondary" onClick={reset}>
-              もう一枚作る
+            <button type="button" className="btn-secondary" onClick={reset}>
+              再做一張
             </button>
           </div>
         )}
 
         <div className="footer">
-          証明写真メーカー · For joke purposes only · 本物の証明写真には使用しないでください
+          日式證件照產生器 · 自動去背、背景合成、圖片輸出
         </div>
       </div>
     </>
